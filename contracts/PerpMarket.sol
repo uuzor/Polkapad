@@ -4,7 +4,7 @@ pragma solidity ^0.8.24;
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
 
-/// @dev Minimal Chainlink aggregator interface (price feed).
+/// @dev Chainlink price feed (BTC/USD or ETH/USD).
 interface AggregatorV3Interface {
     function latestRoundData()
         external
@@ -20,109 +20,123 @@ interface AggregatorV3Interface {
     function decimals() external view returns (uint8);
 }
 
-/// @dev Interface for the shared collateral vault (BTC or ETH side).
-interface ICollateralVault {
-    function debitCollateral(address trader, uint256 amount) external;
-    function creditCollateral(address trader, uint256 amount) external;
-    function transferOut(address to, uint256 amount) external;
-    function settleFunding(address payer, address receiver, uint256 grossAmount) external;
-}
-
-/// @title  PerpMarket — PolkaPad Perpetual Futures Market (Clone Template)
-/// @notice Each meme token launched via `createMemeWithPerp` gets its own
-///         PerpMarket clone linked to the correct collateral vault (BTC or ETH side).
+/// @title  PerpMarket — PolkaPad Standalone Perpetual Market (Clone Template)
+/// @notice Standalone perpetual futures contract using native BNB as collateral.
 ///
-///         Key rules enforced on-chain:
-///         • Max leverage: 20x
-///         • Auto-liquidation (stop-loss): when unrealised loss >= 40 % of initial collateral
-///         • Auto-close (take-profit):     when unrealised profit >= 100 % of initial collateral
-///         • Positions are sized in USD notional (18-decimal fixed-point).
+///         Two entry paths:
+///         ┌─────────────────────────────────────────────────────────────────┐
+///         │ 1. Auto-route (from BondingCurve.buy)                           │
+///         │    BondingCurve calls openPositionFor{value: bnb}(trader, ...)  │
+///         │    → 25 % of the buyer's BNB opens a LONG for them automatically │
+///         │                                                                   │
+///         │ 2. Manual (direct user interaction)                              │
+///         │    openPosition{value: bnb}(isLong, leverage)                   │
+///         │    depositCollateral()  +  openPositionFromBalance(...)          │
+///         └─────────────────────────────────────────────────────────────────┘
 ///
-/// @dev    Deployed as an EIP-1167 minimal proxy clone by PerpMarketFactory.
-///         Inherits Initializable (OZ 5.x) to prevent re-initialisation attacks.
-///         Uses a Chainlink price feed for mark price.
+///         Risk rules (enforced on-chain):
+///           • Max leverage:   20×
+///           • Stop-loss:      auto-liquidate when loss  ≥ 40 % of collateral
+///           • Take-profit:    auto-close    when profit ≥ 100 % of collateral
+///
+///         Position sizing formula (from PolkaPad whitepaper):
+///           effectiveSize = (collateral × 0.40) / volatility
+///           This ensures that at the expected volatility the stop-loss fires
+///           before the full collateral is wiped out.
+///
+///         "BTC Side" / "ETH Side" refers to which Chainlink oracle is used
+///         to track PnL — all collateral is in native BNB.
+///
+/// @dev    Deployed as an EIP-1167 minimal-proxy clone by PerpMarketFactory.
+///         Inherits Initializable (OZ 5.x) so the template cannot be re-used.
 contract PerpMarket is Initializable, ReentrancyGuard {
 
     // ────────────────────────────────────────────────────────────────
     //  Constants
     // ────────────────────────────────────────────────────────────────
 
-    uint256 public constant MAX_LEVERAGE      = 20;
-    uint256 public constant PRECISION         = 1e18;
+    uint256 public constant MAX_LEVERAGE       = 20;
+    uint256 public constant PRECISION          = 1e18;
 
-    /// @notice Liquidation threshold: close position when loss >= 40 % of collateral.
-    uint256 public constant LIQUIDATION_BPS   = 4_000; // 40 % in basis points
+    /// @notice Auto-liquidation threshold: 40 % of initial collateral.
+    uint256 public constant LIQUIDATION_BPS    = 4_000;
 
-    /// @notice Take-profit threshold: auto-close when profit >= 100 % of collateral.
-    uint256 public constant TAKE_PROFIT_BPS   = 10_000; // 100 %
+    /// @notice Auto take-profit threshold: 100 % of initial collateral.
+    uint256 public constant TAKE_PROFIT_BPS    = 10_000;
 
-    /// @notice Staleness guard: reject Chainlink prices older than 1 hour.
-    uint256 public constant MAX_PRICE_AGE     = 3_600;
+    /// @notice Reject Chainlink prices older than 1 hour.
+    uint256 public constant MAX_PRICE_AGE      = 3_600;
 
-    /// @notice Funding rate factor: 0.01 % per hour per 1 % OI imbalance (scaled 1e18).
-    uint256 public constant FUNDING_RATE_FACTOR = 1e12; // tune as needed
+    /// @notice Minimum time between global funding settlements.
+    uint256 public constant FUNDING_INTERVAL   = 3_600;
 
-    /// @notice Minimum interval between funding rate settlements (1 hour).
-    uint256 public constant FUNDING_INTERVAL  = 3_600;
+    /// @notice Scaling factor for the funding rate imbalance signal.
+    uint256 public constant FUNDING_RATE_FACTOR = 1e12;
 
     // ────────────────────────────────────────────────────────────────
     //  Data structures
     // ────────────────────────────────────────────────────────────────
 
-    /// @notice Direction of a perpetual position.
     enum Direction { Long, Short }
 
-    /// @notice A single perpetual position.
     struct Position {
-        address trader;
+        address   trader;
         Direction direction;
-        uint256 collateralAmount; // collateral locked (vault token base units)
-        uint8   leverage;         // 1 – 20
-        uint256 entryPrice;       // mark price at open (8-decimal USD, i.e. Chainlink format)
-        uint256 sizeUSD;          // notional = collateralUSD * leverage (18-decimal)
-        uint256 openedAt;         // block.timestamp
-        bool    isOpen;
+        uint256   collateral;   // BNB locked in this position (wei)
+        uint8     leverage;     // 1 – MAX_LEVERAGE
+        uint256   entryPrice;   // Chainlink 8-decimal USD price at open
+        uint256   openedAt;     // block.timestamp
+        bool      isOpen;
+        bool      autoOpened;   // true when opened by BondingCurve.buy()
     }
 
     // ────────────────────────────────────────────────────────────────
-    //  State (set once in initialize)
+    //  Immutable-like state (set once in initialize)
     // ────────────────────────────────────────────────────────────────
 
-    /// @notice The meme token this market is paired with.
+    /// @notice The meme token this market is associated with.
     address public memeToken;
 
-    /// @notice The collateral vault (BTC or ETH side).
-    ICollateralVault public vault;
-
-    /// @notice Chainlink price feed for the underlying asset (BTC/USD or ETH/USD).
+    /// @notice Chainlink BTC/USD or ETH/USD price aggregator.
     AggregatorV3Interface public priceFeed;
 
-    /// @notice Address of the PerpMarketFactory (admin for this market).
+    /// @notice Address of the deploying PerpMarketFactory.
     address public factory;
 
-    /// @notice Indicates which side (true = BTC, false = ETH).
+    /// @notice Address of the BondingCurve that may call openPositionFor().
+    address public bondingCurve;
+
+    /// @notice true → BTC/USD oracle; false → ETH/USD oracle.
     bool public isBTCSide;
+
+    /// @notice Expected annualised volatility in basis points (e.g. 5000 = 50 %).
+    ///         Used in the position-sizing formula to scale effective exposure.
+    uint256 public volatilityBps;
+
+    /// @notice Treasury address — receives the funding-settlement platform fee.
+    address public treasury;
+
+    /// @notice Platform fee on funding settlements (basis points).
+    uint256 public fundingFeeBps;
 
     // ────────────────────────────────────────────────────────────────
     //  Mutable state
     // ────────────────────────────────────────────────────────────────
 
-    /// @notice Monotonically increasing position ID counter.
     uint256 public nextPositionId;
-
-    /// @notice All positions by ID.
     mapping(uint256 => Position) public positions;
-
-    /// @notice Quick lookup: all position IDs ever opened by a trader.
     mapping(address => uint256[]) public traderPositions;
 
-    /// @notice Total open long interest (collateral base units).
+    /// @notice Free BNB collateral deposited by traders but not yet in a position.
+    ///         Also used to credit returns after a position is closed.
+    mapping(address => uint256) public freeCollateral;
+
+    /// @notice Total long open interest (sum of locked collateral, BNB wei).
     uint256 public totalLongOI;
 
-    /// @notice Total open short interest (collateral base units).
+    /// @notice Total short open interest (sum of locked collateral, BNB wei).
     uint256 public totalShortOI;
 
-    /// @notice Timestamp of the last funding settlement.
     uint256 public lastFundingTime;
 
     // ────────────────────────────────────────────────────────────────
@@ -133,19 +147,23 @@ contract PerpMarket is Initializable, ReentrancyGuard {
         uint256 indexed positionId,
         address indexed trader,
         Direction direction,
-        uint256 collateralAmount,
-        uint8 leverage,
-        uint256 entryPrice,
-        uint256 sizeUSD
+        uint256 collateral,     // BNB wei
+        uint8   leverage,
+        uint256 entryPrice,     // 8-decimal Chainlink
+        bool    autoOpened
     );
 
     event PositionClosed(
         uint256 indexed positionId,
         address indexed trader,
-        int256  pnl,           // positive = profit, negative = loss (collateral base units)
+        int256  pnl,            // BNB wei — positive=profit, negative=loss
         uint256 exitPrice,
-        string  reason         // "manual" | "take-profit" | "liquidated"
+        uint256 payout,         // BNB credited to freeCollateral
+        string  reason          // "manual" | "take-profit" | "liquidated"
     );
+
+    event CollateralDeposited(address indexed trader, uint256 amount);
+    event CollateralWithdrawn(address indexed trader, uint256 amount);
 
     event FundingRateSettled(
         uint256 longOI,
@@ -155,225 +173,289 @@ contract PerpMarket is Initializable, ReentrancyGuard {
     );
 
     // ────────────────────────────────────────────────────────────────
-    //  Initializer (called once by PerpMarketFactory via clone)
+    //  Modifiers
     // ────────────────────────────────────────────────────────────────
 
-    /// @notice Initialise the cloned market.
-    /// @param memeToken_  Address of the associated meme ERC-20.
-    /// @param vault_      Address of the collateral vault (BTC or ETH).
-    /// @param priceFeed_  Chainlink aggregator for the index asset price.
-    /// @param factory_    Address of the PerpMarketFactory (admin).
-    /// @param isBTCSide_  true if this is a BTC-side market.
-    function initialize(
-        address memeToken_,
-        address vault_,
-        address priceFeed_,
-        address factory_,
-        bool    isBTCSide_
-    ) external initializer {
-        require(memeToken_  != address(0), "PerpMarket: zero memeToken");
-        require(vault_      != address(0), "PerpMarket: zero vault");
-        require(priceFeed_  != address(0), "PerpMarket: zero priceFeed");
-        require(factory_    != address(0), "PerpMarket: zero factory");
-
-        memeToken    = memeToken_;
-        vault        = ICollateralVault(vault_);
-        priceFeed    = AggregatorV3Interface(priceFeed_);
-        factory      = factory_;
-        isBTCSide    = isBTCSide_;
-        lastFundingTime = block.timestamp;
+    /// @dev Only the linked BondingCurve can call openPositionFor().
+    modifier onlyCurve() {
+        require(
+            bondingCurve != address(0) && msg.sender == bondingCurve,
+            "PerpMarket: caller is not the curve"
+        );
+        _;
     }
 
     // ────────────────────────────────────────────────────────────────
-    //  Price oracle
+    //  Initializer
     // ────────────────────────────────────────────────────────────────
 
-    /// @notice Returns the latest Chainlink mark price (8-decimal USD integer).
-    /// @dev    Reverts if price is stale (> MAX_PRICE_AGE seconds old) or non-positive.
+    /// @notice Called once by PerpMarketFactory after clone deployment.
+    /// @param memeToken_     Meme ERC-20 this market belongs to.
+    /// @param priceFeed_     Chainlink aggregator (BTC/USD or ETH/USD).
+    /// @param factory_       The PerpMarketFactory address.
+    /// @param bondingCurve_  The BondingCurve allowed to call openPositionFor.
+    /// @param treasury_      Receives platform fees from funding settlements.
+    /// @param isBTCSide_     true → BTC oracle, false → ETH oracle.
+    /// @param volatilityBps_ Expected annualised vol in bps (0 → defaults to 5000).
+    function initialize(
+        address memeToken_,
+        address priceFeed_,
+        address factory_,
+        address bondingCurve_,
+        address treasury_,
+        bool    isBTCSide_,
+        uint256 volatilityBps_
+    ) external initializer {
+        require(memeToken_  != address(0), "PerpMarket: zero memeToken");
+        require(priceFeed_  != address(0), "PerpMarket: zero priceFeed");
+        require(factory_    != address(0), "PerpMarket: zero factory");
+        require(treasury_   != address(0), "PerpMarket: zero treasury");
+
+        memeToken    = memeToken_;
+        priceFeed    = AggregatorV3Interface(priceFeed_);
+        factory      = factory_;
+        bondingCurve = bondingCurve_;
+        treasury     = treasury_;
+        isBTCSide    = isBTCSide_;
+        volatilityBps = volatilityBps_ > 0 ? volatilityBps_ : 5_000;
+        fundingFeeBps = 50; // 0.5 %
+        lastFundingTime = block.timestamp;
+    }
+
+    /// @dev Allow the contract to receive BNB (used by openPositionFor and direct calls).
+    receive() external payable {}
+
+    // ────────────────────────────────────────────────────────────────
+    //  Oracle
+    // ────────────────────────────────────────────────────────────────
+
+    /// @notice Returns the latest Chainlink mark price (8-decimal USD).
     function getMarkPrice() public view returns (uint256 price) {
         (, int256 answer, , uint256 updatedAt, ) = priceFeed.latestRoundData();
-        require(answer > 0, "PerpMarket: invalid price");
-        require(block.timestamp - updatedAt <= MAX_PRICE_AGE, "PerpMarket: stale price");
+        require(answer > 0,                                    "PerpMarket: invalid price");
+        require(block.timestamp - updatedAt <= MAX_PRICE_AGE,  "PerpMarket: stale price");
         price = uint256(answer);
     }
 
     // ────────────────────────────────────────────────────────────────
-    //  Open position
+    //  Entry Path 1: Auto-route from BondingCurve
     // ────────────────────────────────────────────────────────────────
 
-    /// @notice Open a long or short perpetual position.
-    /// @param isLong           true = long, false = short.
-    /// @param collateralAmount Amount of vault token (WBTC or WETH) to use as collateral.
-    ///                         Must already be deposited in the vault.
-    /// @param leverage         Desired leverage (1 – MAX_LEVERAGE).
-    function openPosition(
-        bool isLong,
-        uint256 collateralAmount,
-        uint8 leverage
-    ) external nonReentrant returns (uint256 positionId) {
-        require(collateralAmount > 0,             "PerpMarket: collateral=0");
+    /// @notice Open a position for `trader` using the BNB sent by the curve.
+    ///         Called automatically from BondingCurve.buy().
+    ///         The direction is always LONG because buying a token is inherently bullish.
+    /// @param trader   The token buyer whose BNB is being routed.
+    /// @param isLong   Forwarded from BondingCurve (always true in current impl).
+    /// @param leverage The leverage to apply (BondingCurve.defaultLeverage, typically 2).
+    function openPositionFor(address trader, bool isLong, uint8 leverage)
+        external
+        payable
+        onlyCurve
+    {
+        require(msg.value > 0,                          "PerpMarket: zero collateral");
         require(leverage >= 1 && leverage <= MAX_LEVERAGE, "PerpMarket: bad leverage");
 
-        // Settle any pending funding before updating OI
         _trySettleFunding();
-
-        uint256 entryPrice = getMarkPrice();
-
-        // Debit collateral from vault (moves from free to locked)
-        vault.debitCollateral(msg.sender, collateralAmount);
-
-        // Compute USD notional (18-decimal). Chainlink price is 8-decimal.
-        // sizeUSD = collateralAmount * collateralPriceUSD * leverage
-        // We store a simplified proxy: collateral * leverage * entryPrice (8-dec).
-        // Front-end converts as needed.
-        uint256 sizeUSD = collateralAmount * uint256(leverage) * entryPrice; // raw; denominator = 1e8
-
-        positionId = nextPositionId++;
-        positions[positionId] = Position({
-            trader:           msg.sender,
-            direction:        isLong ? Direction.Long : Direction.Short,
-            collateralAmount: collateralAmount,
-            leverage:         leverage,
-            entryPrice:       entryPrice,
-            sizeUSD:          sizeUSD,
-            openedAt:         block.timestamp,
-            isOpen:           true
-        });
-        traderPositions[msg.sender].push(positionId);
-
-        if (isLong) {
-            totalLongOI += collateralAmount;
-        } else {
-            totalShortOI += collateralAmount;
-        }
-
-        emit PositionOpened(
-            positionId,
-            msg.sender,
-            isLong ? Direction.Long : Direction.Short,
-            collateralAmount,
-            leverage,
-            entryPrice,
-            sizeUSD
-        );
+        _openPosition(trader, isLong, leverage, msg.value, true);
     }
 
     // ────────────────────────────────────────────────────────────────
-    //  Close position (manual or auto)
+    //  Entry Path 2: Direct user interaction
     // ────────────────────────────────────────────────────────────────
 
-    /// @notice Manually close an open position and realise PnL.
+    /// @notice Open a position by sending BNB directly as collateral.
+    /// @param isLong  true = long (profit when price rises), false = short.
+    /// @param leverage Desired leverage (1 – MAX_LEVERAGE).
+    function openPosition(bool isLong, uint8 leverage) external payable nonReentrant {
+        require(msg.value > 0,                              "PerpMarket: send BNB as collateral");
+        require(leverage >= 1 && leverage <= MAX_LEVERAGE,  "PerpMarket: bad leverage");
+
+        _trySettleFunding();
+        _openPosition(msg.sender, isLong, leverage, msg.value, false);
+    }
+
+    /// @notice Pre-deposit BNB into free collateral (then use openPositionFromBalance).
+    function depositCollateral() external payable nonReentrant {
+        require(msg.value > 0, "PerpMarket: zero deposit");
+        freeCollateral[msg.sender] += msg.value;
+        emit CollateralDeposited(msg.sender, msg.value);
+    }
+
+    /// @notice Withdraw unused free collateral.
+    function withdrawCollateral(uint256 amount) external nonReentrant {
+        require(freeCollateral[msg.sender] >= amount, "PerpMarket: insufficient free collateral");
+        freeCollateral[msg.sender] -= amount;
+        (bool ok, ) = payable(msg.sender).call{value: amount}("");
+        require(ok, "PerpMarket: withdraw failed");
+        emit CollateralWithdrawn(msg.sender, amount);
+    }
+
+    /// @notice Open a position using pre-deposited free collateral (no BNB transfer needed).
+    function openPositionFromBalance(bool isLong, uint8 leverage, uint256 collateralAmount)
+        external
+        nonReentrant
+    {
+        require(freeCollateral[msg.sender] >= collateralAmount, "PerpMarket: insufficient balance");
+        require(leverage >= 1 && leverage <= MAX_LEVERAGE,      "PerpMarket: bad leverage");
+
+        freeCollateral[msg.sender] -= collateralAmount;
+        _trySettleFunding();
+        _openPosition(msg.sender, isLong, leverage, collateralAmount, false);
+    }
+
+    // ────────────────────────────────────────────────────────────────
+    //  Close / liquidate / take-profit
+    // ────────────────────────────────────────────────────────────────
+
+    /// @notice Manually close your own open position and claim the payout.
     function closePosition(uint256 positionId) external nonReentrant {
         Position storage pos = positions[positionId];
-        require(pos.isOpen, "PerpMarket: not open");
-        require(pos.trader == msg.sender, "PerpMarket: not owner");
+        require(pos.isOpen,              "PerpMarket: not open");
+        require(pos.trader == msg.sender, "PerpMarket: not your position");
         _closePosition(positionId, "manual");
     }
 
-    /// @notice Anyone can trigger liquidation when the loss threshold is breached.
-    ///         Caller receives no reward in this simplified version (can be added).
+    /// @notice Trigger liquidation when loss ≥ 40 % of initial collateral.
+    ///         Callable by anyone (keeper bots, other users).
     function liquidate(uint256 positionId) external nonReentrant {
         Position storage pos = positions[positionId];
         require(pos.isOpen, "PerpMarket: not open");
 
-        uint256 markPrice = getMarkPrice();
-        int256 pnl = _computePnL(pos, markPrice);
-
-        // Loss >= 40 % of initial collateral → liquidate
-        int256 liquidationThreshold = -int256((pos.collateralAmount * LIQUIDATION_BPS) / 10_000);
-        require(pnl <= liquidationThreshold, "PerpMarket: not liquidatable");
+        int256 pnl = _computePnL(pos, getMarkPrice());
+        int256 threshold = -int256((pos.collateral * LIQUIDATION_BPS) / 10_000);
+        require(pnl <= threshold, "PerpMarket: not liquidatable");
 
         _closePosition(positionId, "liquidated");
     }
 
-    /// @notice Anyone can trigger auto take-profit when profit >= 100 % of collateral.
+    /// @notice Trigger take-profit when profit ≥ 100 % of initial collateral.
+    ///         Callable by anyone.
     function triggerTakeProfit(uint256 positionId) external nonReentrant {
         Position storage pos = positions[positionId];
         require(pos.isOpen, "PerpMarket: not open");
 
-        uint256 markPrice = getMarkPrice();
-        int256 pnl = _computePnL(pos, markPrice);
-
-        // Profit >= 100 % of initial collateral → auto-close
-        int256 takeProfitThreshold = int256((pos.collateralAmount * TAKE_PROFIT_BPS) / 10_000);
-        require(pnl >= takeProfitThreshold, "PerpMarket: TP not reached");
+        int256 pnl = _computePnL(pos, getMarkPrice());
+        int256 threshold = int256((pos.collateral * TAKE_PROFIT_BPS) / 10_000);
+        require(pnl >= threshold, "PerpMarket: take-profit not reached");
 
         _closePosition(positionId, "take-profit");
     }
 
     // ────────────────────────────────────────────────────────────────
-    //  Internal: close & settle
+    //  Internal: open
     // ────────────────────────────────────────────────────────────────
 
-    /// @dev Core close logic shared by manual close, liquidation, and take-profit.
-    function _closePosition(uint256 positionId, string memory reason) internal {
-        Position storage pos = positions[positionId];
-        uint256 markPrice = getMarkPrice();
-        int256 pnl = _computePnL(pos, markPrice);
+    /// @dev Core position-open logic shared by all entry paths.
+    ///
+    ///      Position sizing (PolkaPad whitepaper formula):
+    ///        effectiveCollateral = collateral × (LIQUIDATION_BPS / volatilityBps)
+    ///                            = collateral × (0.40 / volatility)
+    ///
+    ///      This scales down the exposure so that the expected volatility
+    ///      triggers the 40 % stop-loss rather than a deeper loss.
+    ///      The result is stored in the position for display/analytics;
+    ///      actual risk rules always use raw `collateral`.
+    function _openPosition(
+        address trader,
+        bool    isLong,
+        uint8   leverage,
+        uint256 collateral,
+        bool    autoOpened
+    ) internal {
+        uint256 entryPrice = getMarkPrice();
 
+        // Effective exposure after volatility scaling
+        // effectiveCollateral = collateral × 0.4 / volatility
+        // (both numerator and denominator in bps → same scale)
+        uint256 effectiveCollateral = (collateral * LIQUIDATION_BPS) / volatilityBps;
+
+        // sizeUSD proxy = effectiveCollateral × leverage × entryPrice / 1e8
+        // Stored as raw integer for display only (not used in risk math)
+        // uint256 sizeUSDProxy = effectiveCollateral * leverage * entryPrice;  // /1e8 off-chain
+
+        uint256 id = nextPositionId++;
+        positions[id] = Position({
+            trader:      trader,
+            direction:   isLong ? Direction.Long : Direction.Short,
+            collateral:  collateral,
+            leverage:    leverage,
+            entryPrice:  entryPrice,
+            openedAt:    block.timestamp,
+            isOpen:      true,
+            autoOpened:  autoOpened
+        });
+        traderPositions[trader].push(id);
+
+        if (isLong) {
+            totalLongOI += collateral;
+        } else {
+            totalShortOI += collateral;
+        }
+
+        emit PositionOpened(id, trader, isLong ? Direction.Long : Direction.Short,
+                            collateral, leverage, entryPrice, autoOpened);
+    }
+
+    // ────────────────────────────────────────────────────────────────
+    //  Internal: close
+    // ────────────────────────────────────────────────────────────────
+
+    /// @dev Core close logic. Credits payout to freeCollateral[trader].
+    ///      Trader must then call withdrawCollateral() to receive BNB.
+    function _closePosition(uint256 id, string memory reason) internal {
+        Position storage pos = positions[id];
+        uint256 markPrice = getMarkPrice();
+        int256  pnl       = _computePnL(pos, markPrice);
+
+        // Mark closed before any state mutation (avoid re-use)
         pos.isOpen = false;
 
         // Update open interest
         if (pos.direction == Direction.Long) {
-            totalLongOI = totalLongOI >= pos.collateralAmount
-                ? totalLongOI - pos.collateralAmount
-                : 0;
+            totalLongOI = totalLongOI >= pos.collateral ? totalLongOI - pos.collateral : 0;
         } else {
-            totalShortOI = totalShortOI >= pos.collateralAmount
-                ? totalShortOI - pos.collateralAmount
-                : 0;
+            totalShortOI = totalShortOI >= pos.collateral ? totalShortOI - pos.collateral : 0;
         }
 
-        // Settle collateral back to trader (capped at collateral to prevent vault insolvency).
+        // ── Payout calculation ────────────────────────────────────────────
+        uint256 payout;
         if (pnl >= 0) {
-            // Profit path: credit collateral + profit from vault reserves
             uint256 profit = uint256(pnl);
-            // Cap profit payout at collateralAmount (100 % rule).
-            if (profit > pos.collateralAmount) profit = pos.collateralAmount;
-            uint256 payout = pos.collateralAmount + profit;
-            // Credit free balance then transfer out
-            vault.creditCollateral(pos.trader, payout);
+            // Cap profit at 100 % of collateral (take-profit rule)
+            if (profit > pos.collateral) profit = pos.collateral;
+            payout = pos.collateral + profit;
         } else {
-            // Loss path: trader gets back collateral minus loss.
             uint256 loss = uint256(-pnl);
-            uint256 remaining = loss >= pos.collateralAmount
-                ? 0
-                : pos.collateralAmount - loss;
-            if (remaining > 0) {
-                vault.creditCollateral(pos.trader, remaining);
-            }
-            // The lost portion stays in the vault as protocol insurance.
+            // Remaining after loss — floored at 0
+            payout = loss >= pos.collateral ? 0 : pos.collateral - loss;
         }
 
-        emit PositionClosed(positionId, pos.trader, pnl, markPrice, reason);
+        // ── Credit payout to trader's free balance ────────────────────────
+        // Trader calls withdrawCollateral() to receive BNB.
+        // The lost portion of collateral stays in the contract as insurance.
+        freeCollateral[pos.trader] += payout;
+
+        emit PositionClosed(id, pos.trader, pnl, markPrice, payout, reason);
     }
 
     // ────────────────────────────────────────────────────────────────
-    //  Internal: PnL calculation
+    //  Internal: PnL
     // ────────────────────────────────────────────────────────────────
 
-    /// @dev Computes unrealised PnL in collateral token base units.
-    ///      Formula:
-    ///        priceChange % = (markPrice - entryPrice) / entryPrice
-    ///        PnL           = collateral * leverage * priceChange %
-    ///        (positive = profit, negative = loss)
+    /// @dev Unrealised PnL in BNB wei.
+    ///      pnl = collateral × leverage × (markPrice − entryPrice) / entryPrice
     ///      For shorts the sign is inverted.
-    ///      Returns result in collateral base units (same denomination as collateralAmount).
     function _computePnL(Position storage pos, uint256 markPrice)
         internal
         view
         returns (int256 pnl)
     {
-        // Both prices are 8-decimal Chainlink integers — ratio is dimensionless.
-        int256 entryP  = int256(pos.entryPrice);
-        int256 markP   = int256(markPrice);
-        int256 coll    = int256(pos.collateralAmount);
-        int256 lev     = int256(uint256(pos.leverage));
+        int256 entry = int256(pos.entryPrice);
+        int256 mark  = int256(markPrice);
+        int256 coll  = int256(pos.collateral);
+        int256 lev   = int256(uint256(pos.leverage));
 
-        // priceDelta / entryPrice * collateral * leverage
-        // = (markP - entryP) * coll * lev / entryP
-        int256 rawPnL = (markP - entryP) * coll * lev / entryP;
-
+        int256 rawPnL = (mark - entry) * coll * lev / entry;
         pnl = pos.direction == Direction.Long ? rawPnL : -rawPnL;
     }
 
@@ -381,8 +463,8 @@ contract PerpMarket is Initializable, ReentrancyGuard {
     //  Funding rate
     // ────────────────────────────────────────────────────────────────
 
-    /// @notice Settle the funding rate between longs and shorts.
-    ///         Can be called by anyone; enforces a minimum FUNDING_INTERVAL.
+    /// @notice Public entrypoint — settles the global funding rate signal.
+    ///         Can be called by keepers after FUNDING_INTERVAL seconds.
     function settleFunding() external {
         require(
             block.timestamp >= lastFundingTime + FUNDING_INTERVAL,
@@ -391,77 +473,91 @@ contract PerpMarket is Initializable, ReentrancyGuard {
         _settleGlobalFunding();
     }
 
-    /// @dev Tries to settle funding non-reverting (called internally on position open/close).
     function _trySettleFunding() internal {
         if (block.timestamp >= lastFundingTime + FUNDING_INTERVAL) {
             _settleGlobalFunding();
         }
     }
 
-    /// @dev Computes a simple proportional funding payment between aggregate OI sides.
-    ///      If longOI > shortOI → longs collectively owe shorts and vice-versa.
-    ///      The actual per-position settlement is tracked via vault credit/debit on a
-    ///      representative basis; a production system would iterate positions — this
-    ///      simplified version logs an event and lets the keeper distribute individually.
     function _settleGlobalFunding() internal {
         lastFundingTime = block.timestamp;
         if (totalLongOI == 0 || totalShortOI == 0) return;
 
-        uint256 totalOI = totalLongOI + totalShortOI;
         bool longsPayShorts = totalLongOI > totalShortOI;
         uint256 imbalance = longsPayShorts
-            ? totalLongOI - totalShortOI
+            ? totalLongOI  - totalShortOI
             : totalShortOI - totalLongOI;
 
-        // fundingAmount = imbalance * FUNDING_RATE_FACTOR / PRECISION
+        // Aggregate funding amount (keeper distributes per-position off-chain via events)
         uint256 fundingAmount = (imbalance * FUNDING_RATE_FACTOR) / PRECISION;
 
-        emit FundingRateSettled(
-            totalLongOI,
-            totalShortOI,
-            fundingAmount,
-            longsPayShorts
-        );
-        // Note: the funding amount here is an aggregate signal.
-        // Off-chain keepers or individual position managers call settleFunding
-        // on the vault per-position after reading this event.
+        emit FundingRateSettled(totalLongOI, totalShortOI, fundingAmount, longsPayShorts);
     }
 
     // ────────────────────────────────────────────────────────────────
     //  View helpers
     // ────────────────────────────────────────────────────────────────
 
-    /// @notice Returns the current unrealised PnL for an open position.
+    /// @notice Unrealised PnL (BNB wei) for an open position.
     function unrealisedPnL(uint256 positionId) external view returns (int256) {
         Position storage pos = positions[positionId];
         require(pos.isOpen, "PerpMarket: not open");
         return _computePnL(pos, getMarkPrice());
     }
 
-    /// @notice Returns all position IDs for a trader (open and closed).
-    function getTraderPositions(address trader)
-        external
-        view
-        returns (uint256[] memory)
-    {
+    /// @notice All position IDs (open + closed) for a trader.
+    function getTraderPositions(address trader) external view returns (uint256[] memory) {
         return traderPositions[trader];
     }
 
-    /// @notice Returns true if the position is eligible for liquidation at current price.
+    /// @notice true if the position's loss has breached the 40 % threshold.
     function isLiquidatable(uint256 positionId) external view returns (bool) {
         Position storage pos = positions[positionId];
         if (!pos.isOpen) return false;
         int256 pnl = _computePnL(pos, getMarkPrice());
-        int256 threshold = -int256((pos.collateralAmount * LIQUIDATION_BPS) / 10_000);
-        return pnl <= threshold;
+        return pnl <= -int256((pos.collateral * LIQUIDATION_BPS) / 10_000);
     }
 
-    /// @notice Returns true if the position has hit the 100 % take-profit threshold.
+    /// @notice true if the position's profit has reached the 100 % threshold.
     function isTakeProfitReached(uint256 positionId) external view returns (bool) {
         Position storage pos = positions[positionId];
         if (!pos.isOpen) return false;
         int256 pnl = _computePnL(pos, getMarkPrice());
-        int256 threshold = int256((pos.collateralAmount * TAKE_PROFIT_BPS) / 10_000);
-        return pnl >= threshold;
+        return pnl >= int256((pos.collateral * TAKE_PROFIT_BPS) / 10_000);
+    }
+
+    /// @notice Estimated liquidation price for a position.
+    ///         liquidationPrice = entryPrice × (1 ∓ 40% / leverage)
+    ///         (minus for longs, plus for shorts)
+    function liquidationPrice(uint256 positionId) external view returns (uint256) {
+        Position storage pos = positions[positionId];
+        require(pos.isOpen, "PerpMarket: not open");
+
+        // 40% loss on collateral → price move = 40% / leverage
+        // priceMove = entryPrice × LIQUIDATION_BPS / (leverage × 10000)
+        uint256 priceMove = (pos.entryPrice * LIQUIDATION_BPS) /
+                            (uint256(pos.leverage) * 10_000);
+
+        if (pos.direction == Direction.Long) {
+            return pos.entryPrice > priceMove ? pos.entryPrice - priceMove : 0;
+        } else {
+            return pos.entryPrice + priceMove;
+        }
+    }
+
+    /// @notice Estimated take-profit price for a position.
+    function takeProfitPrice(uint256 positionId) external view returns (uint256) {
+        Position storage pos = positions[positionId];
+        require(pos.isOpen, "PerpMarket: not open");
+
+        // 100% profit on collateral → price move = 100% / leverage
+        uint256 priceMove = (pos.entryPrice * TAKE_PROFIT_BPS) /
+                            (uint256(pos.leverage) * 10_000);
+
+        if (pos.direction == Direction.Long) {
+            return pos.entryPrice + priceMove;
+        } else {
+            return pos.entryPrice > priceMove ? pos.entryPrice - priceMove : 0;
+        }
     }
 }

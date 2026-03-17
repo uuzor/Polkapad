@@ -1,155 +1,149 @@
 /**
- * PolkaPad — full deployment script
+ * PolkaPad — Full Deployment Script
  *
  * Deploy order:
- *   1. CollateralVaultBTC  (WBTC vault)
- *   2. CollateralVaultETH  (WETH vault)
- *   3. PerpMarket          (implementation / template)
- *   4. PerpMarketFactory   (clone factory)
- *   5. TokenFactory        (links to PerpMarketFactory)
- *   6. LiquidityMigrator   (PancakeSwap LP migration)
+ *   1. PerpMarket      (implementation / template — never called directly)
+ *   2. PerpMarketFactory
+ *   3. TokenFactory    (transfer PerpMarketFactory ownership to it)
+ *   4. LiquidityMigrator
  *
- * Environment variables required (set in .env):
- *   PRIVATE_KEY       — deployer wallet
- *   WBTC_ADDRESS      — WBTC token on the target network
- *   WETH_ADDRESS      — WETH token on the target network
- *   TREASURY_ADDRESS  — receives platform fees
- *   PANCAKE_ROUTER    — PancakeSwap v2 router
- *   CL_BTC_USD_FEED   — Chainlink BTC/USD price feed
- *   CL_ETH_USD_FEED   — Chainlink ETH/USD price feed
+ * NOTE: CollateralVaultBTC/ETH are kept in the contracts folder for advanced
+ * manual WBTC/WETH perp trading but are NOT part of the core launch flow.
+ * The core flow uses native BNB inside PerpMarket.
  *
- * BSC Testnet Chainlink feeds (as of 2025):
- *   BTC/USD: 0x5741306c21795FdCBb9b265Ea0255F499DFe515
- *   ETH/USD: 0x143db3CEEfbdfe5631aDD3E50f7614B6ba708BA7
+ * Environment variables (.env):
+ *   PRIVATE_KEY        — deployer wallet
+ *   TREASURY_ADDRESS   — receives platform fees (defaults to deployer)
+ *   PANCAKE_ROUTER     — PancakeSwap v2 router
+ *   LP_RECIPIENT       — LP token recipient (default = burn address)
+ *   CL_BTC_USD_FEED    — Chainlink BTC/USD aggregator
+ *   CL_ETH_USD_FEED    — Chainlink ETH/USD aggregator
+ *
+ * BSC Testnet Chainlink feeds:
+ *   BTC/USD  0x5741306c21795FdCBb9b265Ea0255F499DFe515
+ *   ETH/USD  0x143db3CEEfbdfe5631aDD3E50f7614B6ba708BA7
  */
 
 import { ethers } from "hardhat";
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-
-function env(key: string): string {
-  const v = process.env[key];
-  if (!v) throw new Error(`Missing env var: ${key}`);
-  return v;
-}
 
 function envOr(key: string, fallback: string): string {
   return process.env[key] || fallback;
 }
 
-// ─── Main ─────────────────────────────────────────────────────────────────────
-
 async function main() {
   const [deployer] = await ethers.getSigners();
-  console.log("\n══════════════════════════════════════════");
-  console.log("  PolkaPad Deployment");
-  console.log("══════════════════════════════════════════");
+  const network    = await ethers.provider.getNetwork();
+
+  console.log("\n══════════════════════════════════════════════════════");
+  console.log("  PolkaPad — Deployment");
+  console.log("══════════════════════════════════════════════════════");
   console.log("Deployer :", deployer.address);
-  console.log("Network  :", (await ethers.provider.getNetwork()).name);
-  console.log("Balance  :", ethers.formatEther(await ethers.provider.getBalance(deployer.address)), "BNB\n");
+  console.log("Network  :", network.name, `(chainId ${network.chainId})`);
+  console.log("Balance  :", ethers.formatEther(
+    await ethers.provider.getBalance(deployer.address)
+  ), "BNB\n");
 
-  // ── Read config from env ────────────────────────────────────────────────────
-  const WBTC      = envOr("WBTC_ADDRESS",    "0x0000000000000000000000000000000000000001"); // mock
-  const WETH      = envOr("WETH_ADDRESS",    "0x0000000000000000000000000000000000000002"); // mock
-  const TREASURY  = envOr("TREASURY_ADDRESS", deployer.address);
-  const ROUTER    = envOr("PANCAKE_ROUTER",  "0x0000000000000000000000000000000000000003"); // mock
-  const LP_RECV   = envOr("LP_RECIPIENT",    "0x000000000000000000000000000000000000dEaD"); // burn
-  const FEED_BTC  = envOr("CL_BTC_USD_FEED", "0x5741306c21795FdCBb9b265Ea0255F499DFe515");
-  const FEED_ETH  = envOr("CL_ETH_USD_FEED", "0x143db3CEEfbdfe5631aDD3E50f7614B6ba708BA7");
-  const FUNDING_FEE_BPS = 50; // 0.5 % funding settlement fee
+  // ── Config ──────────────────────────────────────────────────────────────
+  const TREASURY  = envOr("TREASURY_ADDRESS",  deployer.address);
+  const ROUTER    = envOr("PANCAKE_ROUTER",     "0x0000000000000000000000000000000000000001");
+  const LP_RECV   = envOr("LP_RECIPIENT",       "0x000000000000000000000000000000000000dEaD");
+  const FEED_BTC  = envOr("CL_BTC_USD_FEED",   "0x5741306c21795FdCBb9b265Ea0255F499DFe515");
+  const FEED_ETH  = envOr("CL_ETH_USD_FEED",   "0x143db3CEEfbdfe5631aDD3E50f7614B6ba708BA7");
 
-  // ── 1. CollateralVaultBTC ──────────────────────────────────────────────────
-  console.log("1/6  Deploying CollateralVaultBTC …");
-  const VaultBTCFactory = await ethers.getContractFactory("CollateralVaultBTC");
-  const vaultBTC = await VaultBTCFactory.deploy(WBTC, TREASURY, FUNDING_FEE_BPS, deployer.address);
-  await vaultBTC.waitForDeployment();
-  console.log("     CollateralVaultBTC :", await vaultBTC.getAddress());
+  console.log("Treasury    :", TREASURY);
+  console.log("Feed BTC/USD:", FEED_BTC);
+  console.log("Feed ETH/USD:", FEED_ETH, "\n");
 
-  // ── 2. CollateralVaultETH ──────────────────────────────────────────────────
-  console.log("2/6  Deploying CollateralVaultETH …");
-  const VaultETHFactory = await ethers.getContractFactory("CollateralVaultETH");
-  const vaultETH = await VaultETHFactory.deploy(WETH, TREASURY, FUNDING_FEE_BPS, deployer.address);
-  await vaultETH.waitForDeployment();
-  console.log("     CollateralVaultETH :", await vaultETH.getAddress());
-
-  // ── 3. PerpMarket (implementation / template) ─────────────────────────────
-  console.log("3/6  Deploying PerpMarket template …");
-  const PerpMarketFactory = await ethers.getContractFactory("PerpMarket");
-  const perpImpl = await PerpMarketFactory.deploy();
+  // ── 1. PerpMarket implementation ────────────────────────────────────────
+  console.log("1/4  Deploying PerpMarket template …");
+  const PerpMarketCF = await ethers.getContractFactory("PerpMarket");
+  const perpImpl     = await PerpMarketCF.deploy();
   await perpImpl.waitForDeployment();
-  console.log("     PerpMarket (impl)  :", await perpImpl.getAddress());
+  const perpImplAddr = await perpImpl.getAddress();
+  console.log("     PerpMarket (impl) :", perpImplAddr);
 
-  // ── 4. PerpMarketFactory ──────────────────────────────────────────────────
-  console.log("4/6  Deploying PerpMarketFactory …");
-  const PMFactoryFactory = await ethers.getContractFactory("PerpMarketFactory");
-  const perpMarketFactory = await PMFactoryFactory.deploy(
-    await perpImpl.getAddress(),
-    await vaultBTC.getAddress(),
-    await vaultETH.getAddress(),
+  // ── 2. PerpMarketFactory ────────────────────────────────────────────────
+  console.log("2/4  Deploying PerpMarketFactory …");
+  const PMFactoryCF      = await ethers.getContractFactory("PerpMarketFactory");
+  const perpMarketFactory = await PMFactoryCF.deploy(
+    perpImplAddr,
     FEED_BTC,
     FEED_ETH,
-    deployer.address
+    TREASURY,
+    deployer.address   // owner — will be transferred to TokenFactory below
   );
   await perpMarketFactory.waitForDeployment();
-  console.log("     PerpMarketFactory  :", await perpMarketFactory.getAddress());
+  const pmfAddr = await perpMarketFactory.getAddress();
+  console.log("     PerpMarketFactory :", pmfAddr);
 
-  // ── 5. TokenFactory ───────────────────────────────────────────────────────
-  console.log("5/6  Deploying TokenFactory …");
-  const TFFactory = await ethers.getContractFactory("TokenFactory");
-  const tokenFactory = await TFFactory.deploy();
+  // ── 3. TokenFactory ─────────────────────────────────────────────────────
+  console.log("3/4  Deploying TokenFactory …");
+  const TokenFactoryCF = await ethers.getContractFactory("TokenFactory");
+  const tokenFactory    = await TokenFactoryCF.deploy();
   await tokenFactory.waitForDeployment();
   const tfAddr = await tokenFactory.getAddress();
-  console.log("     TokenFactory       :", tfAddr);
+  console.log("     TokenFactory      :", tfAddr);
 
-  // Wire TokenFactory ↔ PerpMarketFactory
-  // TokenFactory needs to call PerpMarketFactory.createMarket (onlyOwner),
-  // so we transfer PerpMarketFactory ownership to TokenFactory.
+  // Wire: transfer PerpMarketFactory ownership → TokenFactory
+  // (so that TokenFactory can call perpMarketFactory.createMarket)
   console.log("     Transferring PerpMarketFactory ownership → TokenFactory …");
   await (await perpMarketFactory.transferOwnership(tfAddr)).wait();
 
-  // Set perpFactory reference on TokenFactory
-  console.log("     Setting perpFactory on TokenFactory …");
-  await (await tokenFactory.setPerpFactory(await perpMarketFactory.getAddress())).wait();
+  // Wire: set perpFactory on TokenFactory
+  console.log("     Setting perpFactory reference on TokenFactory …");
+  await (await tokenFactory.setPerpFactory(pmfAddr)).wait();
 
-  // ── 6. LiquidityMigrator ──────────────────────────────────────────────────
-  console.log("6/6  Deploying LiquidityMigrator …");
-  const MigratorFactory = await ethers.getContractFactory("LiquidityMigrator");
-  const migrator = await MigratorFactory.deploy(deployer.address, ROUTER, LP_RECV);
+  // ── 4. LiquidityMigrator ────────────────────────────────────────────────
+  console.log("4/4  Deploying LiquidityMigrator …");
+  const MigratorCF = await ethers.getContractFactory("LiquidityMigrator");
+  const migrator    = await MigratorCF.deploy(deployer.address, ROUTER, LP_RECV);
   await migrator.waitForDeployment();
-  console.log("     LiquidityMigrator  :", await migrator.getAddress());
+  const migAddr = await migrator.getAddress();
+  console.log("     LiquidityMigrator :", migAddr);
 
-  // ── Summary ───────────────────────────────────────────────────────────────
-  console.log("\n══════════════════════════════════════════");
-  console.log("  Deployment complete — addresses");
-  console.log("══════════════════════════════════════════");
-  console.log({
-    CollateralVaultBTC:  await vaultBTC.getAddress(),
-    CollateralVaultETH:  await vaultETH.getAddress(),
-    PerpMarketImpl:      await perpImpl.getAddress(),
-    PerpMarketFactory:   await perpMarketFactory.getAddress(),
-    TokenFactory:        tfAddr,
-    LiquidityMigrator:   await migrator.getAddress(),
-  });
+  // ── Summary ─────────────────────────────────────────────────────────────
+  const addresses = {
+    PerpMarketImpl:    perpImplAddr,
+    PerpMarketFactory: pmfAddr,
+    TokenFactory:      tfAddr,
+    LiquidityMigrator: migAddr,
+  };
 
-  // ── Example: create a meme + perp ────────────────────────────────────────
-  console.log("\n── Demo: createMemeWithPerp (BTC side) ──");
-  const tx = await tokenFactory.createMemeWithPerp(
-    "PepePad",
-    "PEPEPAD",
-    1_000_000_000,
-    true,  // BTC side
-    TREASURY
+  console.log("\n══════════════════════════════════════════════════════");
+  console.log("  Deployment complete");
+  console.log("══════════════════════════════════════════════════════");
+  console.log(addresses);
+
+  // ── Demo: create a meme + perp in one tx ────────────────────────────────
+  console.log("\n── Demo: createMemeWithPerp (BTC side, 25 % to perp, 2× leverage) ──");
+  const launchTx = await tokenFactory.createMemeWithPerp(
+    "PepePad",       // name
+    "PEPEPAD",       // symbol
+    1_000_000_000,   // 1 billion tokens
+    true,            // BTC side (tracks BTC/USD price)
+    TREASURY         // treasury
   );
-  const rc = await tx.wait();
+  const rc = await launchTx.wait();
+
+  // Parse emitted events
   const iface = tokenFactory.interface;
   for (const log of rc?.logs ?? []) {
     try {
       const parsed = iface.parseLog(log as any);
       if (parsed?.name === "MemeWithPerpCreated") {
-        console.log("Token       :", parsed.args.token);
-        console.log("BondingCurve:", parsed.args.bondingCurve);
-        console.log("PerpMarket  :", parsed.args.perpMarket);
-        console.log("isBTCSide   :", parsed.args.isBTCSide);
+        console.log("Token         :", parsed.args.token);
+        console.log("BondingCurve  :", parsed.args.bondingCurve);
+        console.log("PerpMarket    :", parsed.args.perpMarket);
+        console.log("BTC Side      :", parsed.args.isBTCSide);
+        console.log("Perp Ratio    :", parsed.args.perpRatioBps.toString(), "bps (25 %)");
+        console.log("Auto Leverage :", parsed.args.defaultLeverage.toString(), "×");
+        console.log();
+        console.log("How it works:");
+        console.log("  buyer.buy(100 tokens) with 1 BNB");
+        console.log("  → 0.75 BNB stays in BondingCurve (seeds PancakeSwap LP at graduation)");
+        console.log("  → 0.25 BNB sent to PerpMarket.openPositionFor(buyer, LONG, 2×)");
+        console.log("     • Position auto-closes at +100 % profit  (BTC +50 % → position 2×)");
+        console.log("     • Position auto-liquidates at −40 % loss (BTC −20 % → position 2×)");
       }
     } catch (_) {}
   }

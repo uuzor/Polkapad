@@ -1,6 +1,12 @@
 /**
  * PolkaPad — BTC-Side Perps Page
- * Shows all BTC-collateral perp markets and the trading UI.
+ *
+ * All markets here use the BTC/USD Chainlink oracle for PnL tracking.
+ * Collateral is native BNB.
+ *
+ * When a user buys a token from any market listed here:
+ *   25% of their BNB auto-opens a LONG position (2× leverage by default)
+ *   tracked against BTC/USD price.
  */
 
 import React, { useEffect, useState } from 'react';
@@ -10,9 +16,9 @@ import PerpTradeUI, { MarketInfo } from '../../components/PerpTradeUI';
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4100';
 
 export default function BTCPerpsPage() {
-  const [markets, setMarkets]   = useState<MarketInfo[]>([]);
-  const [loading, setLoading]   = useState(true);
-  const [error,   setError]     = useState('');
+  const [markets, setMarkets] = useState<MarketInfo[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error,   setError]   = useState('');
 
   useEffect(() => {
     fetch(`${API_BASE}/markets/btc-side`)
@@ -33,70 +39,80 @@ export default function BTCPerpsPage() {
       </header>
 
       <div style={s.container}>
-        {/* Page header */}
-        <div style={s.pageHeader}>
-          <div style={s.badge}>₿ BTC Side</div>
-          <h1 style={s.title}>BTC-Side Perpetual Markets</h1>
-          <p style={s.sub}>
-            Trade meme token perps using <strong>WBTC</strong> as collateral.
-            Up to <strong>20× leverage</strong> · auto-liquidation at <strong>−40 %</strong> ·
-            auto take-profit at <strong>+100 %</strong>.
-          </p>
+        {/* Header */}
+        <div style={s.badge}>₿ BTC Side</div>
+        <h1 style={s.title}>BTC-Side Perpetual Markets</h1>
+        <p style={s.sub}>
+          Positions on all these markets track <strong>BTC/USD</strong> (Chainlink oracle).
+          Collateral is <strong>native BNB</strong>. When you buy a meme token here,
+          25% of your BNB auto-opens a LONG on BTC/USD at 2× leverage.
+        </p>
+
+        {/* Mechanics callout */}
+        <div style={s.mechanic}>
+          <div style={s.mechanicRow}>
+            <span style={s.mechanicLabel}>Auto-position (from token buy)</span>
+            <span style={s.mechanicVal}>LONG · 2× leverage · 25% of BNB</span>
+          </div>
+          <div style={s.mechanicRow}>
+            <span style={{ ...s.mechanicLabel, color: '#ff4d6d' }}>Stop-loss</span>
+            <span style={s.mechanicVal}>BTC/USD drops 20% → position −40% → auto-liquidated</span>
+          </div>
+          <div style={s.mechanicRow}>
+            <span style={{ ...s.mechanicLabel, color: '#00e676' }}>Take-profit</span>
+            <span style={s.mechanicVal}>BTC/USD rises 50% → position +100% → auto-closed</span>
+          </div>
+          <div style={s.mechanicRow}>
+            <span style={s.mechanicLabel}>Manual trade</span>
+            <span style={s.mechanicVal}>Long or short, 1–20× leverage, any BNB amount</span>
+          </div>
         </div>
 
-        {/* Stats bar */}
+        {/* Stats */}
         <div style={s.statsBar}>
-          <StatPill label="Active Markets" value={String(markets.length)} />
-          <StatPill label="Collateral"     value="WBTC" />
-          <StatPill label="Max Leverage"   value="20×" />
-          <StatPill label="Stop-Loss"      value="−40 %" />
-          <StatPill label="Take-Profit"    value="+100 %" />
+          <StatPill label="Markets"     val={String(markets.length)} color="#f7931a" />
+          <StatPill label="Oracle"      val="BTC/USD"               color="#f7931a" />
+          <StatPill label="Collateral"  val="BNB"                   color="#f7931a" />
+          <StatPill label="Max Lev"     val="20×"                   color="#f7931a" />
+          <StatPill label="Stop-Loss"   val="−40%"                  color="#ff4d6d" />
+          <StatPill label="Take-Profit" val="+100%"                 color="#00e676" />
         </div>
 
-        {loading && <p style={s.info}>Loading BTC-side markets…</p>}
-        {error   && <p style={s.error}>{error}</p>}
+        {loading && <p style={{ color: '#8080a0', fontSize: 14 }}>Loading…</p>}
+        {error   && <p style={{ color: '#ff4d6d', fontSize: 14 }}>{error}</p>}
 
-        {/* Market list (compact) */}
+        {/* Market cards */}
         {!loading && markets.length > 0 && (
-          <div style={s.marketGrid}>
-            {markets.map((m) => (
-              <MarketCard key={m.memeToken} market={m} />
-            ))}
+          <div style={s.grid}>
+            {markets.map((m) => <MarketCard key={m.memeToken} m={m} />)}
           </div>
         )}
 
         {/* Trade UI */}
-        {!loading && (
-          <PerpTradeUI side="btc" markets={markets} collateral="WBTC" />
-        )}
+        {!loading && <PerpTradeUI side="btc" markets={markets} />}
       </div>
     </main>
   );
 }
 
-function MarketCard({ market }: { market: MarketInfo }) {
+function MarketCard({ m }: { m: MarketInfo }) {
   return (
     <div style={s.card}>
-      <div style={s.cardToken}>
-        {market.memeToken.slice(0, 6)}…{market.memeToken.slice(-4)}
+      <div style={{ fontFamily: 'monospace', fontSize: 12, fontWeight: 700, marginBottom: 8, color: '#f7931a' }}>
+        {m.memeToken.slice(0, 8)}…{m.memeToken.slice(-4)}
       </div>
-      <div style={s.cardRow}>
-        <span style={s.cardLabel}>Long OI</span>
-        <span style={{ color: '#00c853' }}>{market.longOI}</span>
-      </div>
-      <div style={s.cardRow}>
-        <span style={s.cardLabel}>Short OI</span>
-        <span style={{ color: '#ff1744' }}>{market.shortOI}</span>
-      </div>
+      <div style={s.cardRow}><span style={s.cardLabel}>Auto perp</span><span>{m.perpRatioBps / 100}% → LONG {m.defaultLeverage}×</span></div>
+      <div style={s.cardRow}><span style={s.cardLabel}>Long OI</span> <span style={{ color: '#00c853' }}>{m.longOI}</span></div>
+      <div style={s.cardRow}><span style={s.cardLabel}>Short OI</span><span style={{ color: '#ff1744' }}>{m.shortOI}</span></div>
     </div>
   );
 }
 
-function StatPill({ label, value }: { label: string; value: string }) {
+function StatPill({ label, val, color }: { label: string; val: string; color: string }) {
   return (
     <div style={s.pill}>
-      <span style={s.pillLabel}>{label}</span>
-      <span style={s.pillValue}>{value}</span>
+      <span style={{ fontSize: 10, color: '#60607a' }}>{label}</span>
+      <span style={{ fontSize: 13, fontWeight: 700, color }}>{val}</span>
     </div>
   );
 }
@@ -107,20 +123,18 @@ const s: Record<string, React.CSSProperties> = {
   logo:        { fontSize: 20, fontWeight: 700, color: '#e040fb', textDecoration: 'none' },
   nav:         { display: 'flex', gap: 24 },
   navLink:     { color: '#a0a0c0', textDecoration: 'none', fontSize: 15 },
-  container:   { maxWidth: 1100, margin: '0 auto', padding: '40px 24px' },
-  pageHeader:  { marginBottom: 32 },
-  badge:       { display: 'inline-block', background: '#1a0f00', border: '1px solid #f7931a', color: '#f7931a', borderRadius: 20, padding: '3px 14px', fontSize: 12, fontWeight: 700, marginBottom: 12 },
-  title:       { fontSize: 28, fontWeight: 800, marginBottom: 8 },
-  sub:         { color: '#8080a0', fontSize: 14 },
-  statsBar:    { display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 32 },
-  pill:        { background: '#12122a', border: '1px solid #1e1e3a', borderRadius: 8, padding: '8px 16px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 },
-  pillLabel:   { fontSize: 11, color: '#60607a' },
-  pillValue:   { fontSize: 15, fontWeight: 700, color: '#f7931a' },
-  info:        { color: '#8080a0', fontSize: 14 },
-  error:       { color: '#ff4d6d', fontSize: 14 },
-  marketGrid:  { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(180px,1fr))', gap: 12, marginBottom: 32 },
-  card:        { background: '#12122a', border: '1px solid #1e1e3a', borderRadius: 10, padding: 16 },
-  cardToken:   { fontFamily: 'monospace', fontSize: 13, fontWeight: 700, marginBottom: 8 },
-  cardRow:     { display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 },
+  container:   { maxWidth: 1100, margin: '0 auto', padding: '36px 24px' },
+  badge:       { display: 'inline-block', background: '#1a0f00', border: '1px solid #f7931a', color: '#f7931a', borderRadius: 20, padding: '3px 14px', fontSize: 11, fontWeight: 700, marginBottom: 10 },
+  title:       { fontSize: 26, fontWeight: 800, marginBottom: 8 },
+  sub:         { color: '#8080a0', fontSize: 14, marginBottom: 20, lineHeight: 1.6 },
+  mechanic:    { background: '#0f0f22', border: '1px solid #1e1e3a', borderRadius: 10, padding: '14px 18px', marginBottom: 24, fontSize: 13 },
+  mechanicRow: { display: 'flex', gap: 16, marginBottom: 6, flexWrap: 'wrap' },
+  mechanicLabel:{ color: '#8080a0', minWidth: 180 },
+  mechanicVal: { color: '#c0c0e0' },
+  statsBar:    { display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 28 },
+  pill:        { background: '#12122a', border: '1px solid #1e1e3a', borderRadius: 8, padding: '7px 14px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 },
+  grid:        { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(170px,1fr))', gap: 12, marginBottom: 28 },
+  card:        { background: '#12122a', border: '1px solid #1e1e3a', borderRadius: 10, padding: 14 },
+  cardRow:     { display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 3 },
   cardLabel:   { color: '#60607a' },
 };
