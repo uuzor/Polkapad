@@ -1,10 +1,13 @@
 {
-  "name": "bsc-memecoin-launchpad",
-  "version": "0.1.0",
+  "name": "polkapad",
+  "version": "0.2.0",
   "private": true,
+  "description": "PolkaPad — meme perp launchpad on BSC",
   "scripts": {
     "build": "hardhat compile",
-    "test": "hardhat test"
+    "test": "hardhat test",
+    "deploy:testnet": "hardhat run scripts/deploy.ts --network bscTestnet",
+    "deploy:mainnet": "hardhat run scripts/deploy.ts --network bsc"
   },
   "devDependencies": {
     "@nomicfoundation/hardhat-toolbox": "^4.0.0",
@@ -13,9 +16,8 @@
     "typescript": "^5.4.0"
   },
   "dependencies": {
+    "@chainlink/contracts": "^1.2.0",
     "@openzeppelin/contracts": "^5.0.2",
     "dotenv": "^16.4.5"
   }
 }
-
-
